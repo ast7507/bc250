@@ -224,6 +224,8 @@ journalctl -k -b 0 | grep active_cu_number            # → active_cu_number 24 
 
 > **Fedora quick start.** `scripts/fedora-setup.sh` applies §3.1 to §3.8 in one pass on a fresh Fedora install (Ollama with Vulkan, TTM tuning, btrfs-safe swap, zram, tuned, oberon governor) and can add Open WebUI with a LAN firewall rule. Read it first, then run `sudo ./scripts/fedora-setup.sh --help`. It skips the 40-CU unlock and does not install the netscan jobs.
 
+> **Model benchmark.** `scripts/benchmark-models.py` runs the same three prompts against several models and saves a Markdown and CSV table of load time, prompt eval rate, eval rate and GPU/CPU split to `~/bc250-benchmarks/`. Run `python3 scripts/benchmark-models.py --list` to see the presets, then `python3 scripts/benchmark-models.py` (it asks before downloading anything). Use `--models a,b` to pick your own. A model that is not `100% GPU` is flagged; check `OLLAMA_IGPU_ENABLE=1` first. `gpu_busy_percent` is not supported on this board, so use `radeontop` to watch GPU load while it runs.
+
 ### 3.1 Install and enable Vulkan
 
 ```bash
