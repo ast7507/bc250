@@ -142,6 +142,9 @@ mkdir -p /etc/systemd/system/ollama.service.d
 cat > /etc/systemd/system/ollama.service.d/override.conf <<EOF
 [Service]
 Environment="OLLAMA_VULKAN=1"
+# Newer Ollama skips integrated GPUs, and the BC-250 reports as one.
+# Without this every model runs on the CPU (about 9 tok/s on qwen3:8b).
+Environment="OLLAMA_IGPU_ENABLE=1"
 Environment="OLLAMA_FLASH_ATTENTION=1"
 Environment="OLLAMA_KV_CACHE_TYPE=${KV_TYPE}"
 Environment="OLLAMA_CONTEXT_LENGTH=65536"
@@ -151,9 +154,27 @@ Environment="OLLAMA_MAX_QUEUE=4"
 Environment="OLLAMA_GPU_OVERHEAD=0"
 OOMScoreAdjust=-1000
 EOF
+# GPU device access for the service user (render node)
+id ollama >/dev/null 2>&1 && usermod -aG render,video ollama
 systemctl daemon-reload
 systemctl enable ollama
 systemctl restart ollama
+
+log "Checking that Ollama found the GPU"
+GPU_OK=0
+for _ in $(seq 1 30); do
+  LOGS=$(journalctl -u ollama -b --since "-2min" --no-pager 2>/dev/null || true)
+  if grep -q 'inference compute.*library=Vulkan' <<<"$LOGS"; then GPU_OK=1; break; fi
+  if grep -q 'inference compute.*library=cpu' <<<"$LOGS"; then break; fi
+  sleep 2
+done
+if (( GPU_OK )); then
+  echo "Ollama is using the Vulkan GPU."
+else
+  warn "Ollama did not report a Vulkan GPU. Models will run on the CPU."
+  grep -E 'dropping integrated GPU|inference compute' <<<"${LOGS:-}" | tail -3 >&2 || true
+  warn "Check: vulkaninfo --summary, and journalctl -u ollama -b | grep -iE 'vulkan|gpu'"
+fi
 
 # ---------------------------------------------------------------- Open WebUI
 if (( DO_WEBUI )); then
@@ -214,7 +235,7 @@ cat <<EOF
   tuned-adm active                                    # throughput-performance
   systemctl is-active ollama oberon-governor
   swapon --show
-  ollama run qwen3:8b "hello"                         # first model test
+  ollama run qwen3:8b "hello" && ollama ps             # PROCESSOR must say 100% GPU, not CPU
 EOF
 (( DO_WEBUI )) && echo "  Open WebUI: http://<board-ip>:${WEBUI_PORT}  (first account created becomes admin)"
 exit 0

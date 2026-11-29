@@ -233,6 +233,7 @@ sudo mkdir -p /etc/systemd/system/ollama.service.d
 cat <<EOF | sudo tee /etc/systemd/system/ollama.service.d/override.conf
 [Service]
 Environment=OLLAMA_VULKAN=1
+Environment=OLLAMA_IGPU_ENABLE=1
 Environment=OLLAMA_KEEP_ALIVE=30m
 Environment=OLLAMA_MAX_LOADED_MODELS=1
 Environment=OLLAMA_FLASH_ATTENTION=1
@@ -1826,7 +1827,21 @@ Left uncorrected, this 12 GiB cap makes a 35B-A3B MoE look "short-context only" 
 <details>
 <summary><b>▸ Model loads on CPU instead of GPU</b></summary>
 
-Check `OLLAMA_VULKAN=1`: `sudo systemctl show ollama | grep Environment`
+Newer Ollama releases skip integrated GPUs by default, and the BC-250 reports as one. `ollama ps` then shows `100% CPU` and the log says:
+
+```
+msg="dropping integrated GPU; to enable, set OLLAMA_IGPU_ENABLE=1" ... description="AMD BC-250 (RADV GFX1013)"
+```
+
+Fix: add `Environment="OLLAMA_IGPU_ENABLE=1"` to `/etc/systemd/system/ollama.service.d/override.conf`, then `sudo systemctl daemon-reload && sudo systemctl restart ollama`. Check with:
+
+```bash
+sudo systemctl show ollama -p Environment          # OLLAMA_VULKAN=1 and OLLAMA_IGPU_ENABLE=1
+journalctl -u ollama -b | grep "inference compute"  # library=Vulkan, not only library=cpu
+ollama ps                                           # PROCESSOR column: 100% GPU
+```
+
+Also make sure the `ollama` user is in the `render` group: `sudo usermod -aG render,video ollama`.
 
 </details>
 
