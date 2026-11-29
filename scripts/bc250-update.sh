@@ -3,16 +3,16 @@
 #
 # Made for a board set up by scripts/fedora-setup.sh:
 #   - Ollama from ollama.com/install.sh, tuned by
-#     /etc/systemd/system/ollama.service.d/override.conf
+#     drop-ins in /etc/systemd/system/ollama.service.d/ (any file name)
 #     (OLLAMA_VULKAN=1 and OLLAMA_IGPU_ENABLE=1 must survive the update)
 #   - Open WebUI as the podman quadlet open-webui.service, data in the
 #     podman volume "open-webui", port 3000
 #
 # Each run:
 #   1. Backs up the Open WebUI volume (chats, users, settings) and the
-#      Ollama override to /var/backups/bc250, keeping the newest 5.
+#      Ollama drop-ins to /var/backups/bc250, keeping the newest 5.
 #   2. Updates Ollama if a newer release exists, then restores the
-#      override if the installer touched it.
+#      drop-ins if the installer touched them.
 #   3. Pulls the newest Open WebUI image and restarts it.
 #   4. Checks Ollama runs a model at 100% GPU and Open WebUI answers.
 #      If Open WebUI fails, it goes back to the old image and the backup.
@@ -27,7 +27,8 @@ WEBUI_VOLUME="open-webui"
 WEBUI_SERVICE="open-webui.service"
 WEBUI_IMAGE="ghcr.io/open-webui/open-webui:main"
 WEBUI_PORT=3000
-OVERRIDE="/etc/systemd/system/ollama.service.d/override.conf"
+DROPIN_DIR="/etc/systemd/system/ollama.service.d"
+DROPIN_SAVE="/var/backups/bc250/ollama.service.d"
 OLLAMA_API="http://127.0.0.1:11434"
 INSTALL_PATH="/usr/local/sbin/bc250-update"
 TEST_MODEL=""
@@ -135,10 +136,12 @@ backup_webui() {
   done
 }
 
-backup_override() {
-  if [[ -f "$OVERRIDE" ]]; then
+backup_dropins() {
+  # Save every drop-in, whatever it is called (override.conf, vulkan.conf...).
+  if [[ -d "$DROPIN_DIR" ]] && dropins_ok; then
     mkdir -p "$BACKUP_DIR"
-    cp -p "$OVERRIDE" "${BACKUP_DIR}/ollama-override.conf"
+    rm -rf "$DROPIN_SAVE"
+    cp -a "$DROPIN_DIR" "$DROPIN_SAVE"
   fi
 }
 
@@ -171,10 +174,17 @@ latest_ollama() {
     | grep -m1 '"tag_name"' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^"]*' || true
 }
 
-check_override() {
-  [[ -f "$OVERRIDE" ]] \
-    && grep -q 'OLLAMA_VULKAN=1' "$OVERRIDE" \
-    && grep -q 'OLLAMA_IGPU_ENABLE=1' "$OVERRIDE"
+# Both settings present in some drop-in file on disk.
+dropins_ok() {
+  grep -qs 'OLLAMA_VULKAN=1' "$DROPIN_DIR"/*.conf \
+    && grep -qs 'OLLAMA_IGPU_ENABLE=1' "$DROPIN_DIR"/*.conf
+}
+
+# Both settings in the environment systemd actually gives the service.
+effective_ok() {
+  local env
+  env=$(systemctl show ollama -p Environment --value 2>/dev/null || true)
+  grep -qw 'OLLAMA_VULKAN=1' <<<"$env" && grep -qw 'OLLAMA_IGPU_ENABLE=1' <<<"$env"
 }
 
 update_ollama() {
@@ -193,10 +203,10 @@ update_ollama() {
 
   # The installer rewrites ollama.service but should leave the drop-in.
   # Put the saved copy back if it did not.
-  if ! check_override && [[ -f "${BACKUP_DIR}/ollama-override.conf" ]]; then
-    warn "Ollama override was changed by the installer. Restoring the saved copy."
-    mkdir -p "$(dirname "$OVERRIDE")"
-    cp -p "${BACKUP_DIR}/ollama-override.conf" "$OVERRIDE"
+  if ! dropins_ok && [[ -d "$DROPIN_SAVE" ]]; then
+    warn "Ollama drop-ins were changed by the installer. Restoring the saved copies."
+    mkdir -p "$DROPIN_DIR"
+    cp -a "$DROPIN_SAVE/." "$DROPIN_DIR/"
   fi
   id ollama >/dev/null 2>&1 && usermod -aG render,video ollama
   systemctl daemon-reload
@@ -254,7 +264,7 @@ verify() {
   if ! systemctl is-active --quiet ollama; then
     fail "Ollama service is not running. Check: journalctl -u ollama -n 50"
   else
-    check_override || fail "OLLAMA_VULKAN=1 or OLLAMA_IGPU_ENABLE=1 is missing from $OVERRIDE. Re-run fedora-setup.sh."
+    effective_ok || fail "The ollama service does not have OLLAMA_VULKAN=1 and OLLAMA_IGPU_ENABLE=1 set. Check: systemctl show ollama -p Environment"
     local i
     for i in $(seq 1 30); do
       curl -fsS --max-time 3 "${OLLAMA_API}/api/version" >/dev/null 2>&1 && break
@@ -281,6 +291,18 @@ verify() {
         fail "Ollama could not run $model."
       fi
     fi
+  fi
+
+  log "Checking that the board cannot go to sleep"
+  local t bad=""
+  for t in sleep.target suspend.target hibernate.target hybrid-sleep.target; do
+    [[ "$(systemctl is-enabled "$t" 2>/dev/null || true)" == "masked" ]] || bad+=" $t"
+  done
+  if [[ -n "$bad" ]]; then
+    warn "Sleep is not fully off (not masked:${bad}). Ollama and Open WebUI stop while the board sleeps."
+    warn "Fix: sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target"
+  else
+    echo "Sleep and suspend are off."
   fi
 
   if (( DO_WEBUI )) && have_webui; then
@@ -355,7 +377,7 @@ case "$ACTION" in
 esac
 
 LAST_BACKUP=""
-backup_override
+backup_dropins
 if have_webui; then
   backup_webui
 else
