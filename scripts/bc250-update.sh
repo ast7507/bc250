@@ -293,6 +293,18 @@ verify() {
     fi
   fi
 
+  log "Checking that the board cannot go to sleep"
+  local t bad=""
+  for t in sleep.target suspend.target hibernate.target hybrid-sleep.target; do
+    [[ "$(systemctl is-enabled "$t" 2>/dev/null || true)" == "masked" ]] || bad+=" $t"
+  done
+  if [[ -n "$bad" ]]; then
+    warn "Sleep is not fully off (not masked:${bad}). Ollama and Open WebUI stop while the board sleeps."
+    warn "Fix: sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target"
+  else
+    echo "Sleep and suspend are off."
+  fi
+
   if (( DO_WEBUI )) && have_webui; then
     log "Checking Open WebUI"
     if wait_webui; then

@@ -8,6 +8,7 @@
 #   - tuned throughput-performance (CPU governor)
 #   - oberon GPU governor from COPR
 #   - Ollama with the Vulkan backend and the tuned override
+#   - sleep and suspend turned off
 #   - optional: Open WebUI (podman quadlet) and a firewalld rule for your LAN
 #
 # Not included on purpose: the 40-CU unlock (breaks on every kernel update)
@@ -220,6 +221,24 @@ EOF
   echo "Note: the Fedora Workstation firewall zone already allows ports 1025-65535; Server does not."
 fi
 
+# ---------------------------------------------------------------- no sleep
+log "Turning off sleep and suspend (this board is a server)"
+# Masking the targets blocks suspend from any source: GNOME, logind, the power button.
+systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
+# Stop GNOME from trying to suspend when idle, for every user and the login screen.
+if command -v dconf >/dev/null 2>&1; then
+  for db in local gdm; do
+    mkdir -p "/etc/dconf/db/${db}.d"
+    cat > "/etc/dconf/db/${db}.d/00-bc250-no-suspend" <<EOF
+[org/gnome/settings-daemon/plugins/power]
+sleep-inactive-ac-type='nothing'
+sleep-inactive-battery-type='nothing'
+EOF
+  done
+  [[ -f /etc/dconf/profile/user ]] || printf 'user-db:user\nsystem-db:local\n' > /etc/dconf/profile/user
+  dconf update || true
+fi
+
 # ---------------------------------------------------------------- headless
 if (( HEADLESS )); then
   log "Setting default boot target to text mode"
@@ -234,6 +253,7 @@ cat <<EOF
   vulkaninfo --summary | grep -i deviceName          # AMD BC-250 (RADV GFX1013)
   tuned-adm active                                    # throughput-performance
   systemctl is-active ollama oberon-governor
+  systemctl is-enabled sleep.target                   # masked
   swapon --show
   ollama run qwen3:8b "hello" && ollama ps             # PROCESSOR must say 100% GPU, not CPU
 EOF
