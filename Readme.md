@@ -222,6 +222,8 @@ journalctl -k -b 0 | grep active_cu_number            # → active_cu_number 24 
 
 ## 3. Ollama + Vulkan Setup
 
+> **Fedora quick start.** `scripts/fedora-setup.sh` applies §3.1 to §3.8 in one pass on a fresh Fedora install (Ollama with Vulkan, TTM tuning, btrfs-safe swap, zram, tuned, oberon governor) and can add Open WebUI with a LAN firewall rule. Read it first, then run `sudo ./scripts/fedora-setup.sh --help`. It skips the 40-CU unlock and does not install the netscan jobs.
+
 ### 3.1 Install and enable Vulkan
 
 ```bash
@@ -238,7 +240,7 @@ Environment=OLLAMA_GPU_OVERHEAD=0
 Environment=OLLAMA_CONTEXT_LENGTH=65536
 Environment=OLLAMA_MAX_QUEUE=4
 OOMScoreAdjust=-1000
-Environment=OLLAMA_KV_CACHE_TYPE=q4_0
+Environment=OLLAMA_KV_CACHE_TYPE=q8_0
 EOF
 sudo systemctl daemon-reload && sudo systemctl restart ollama
 ```
@@ -269,6 +271,9 @@ printf "w /sys/module/ttm/parameters/pages_limit - - - - 4194304\n\
 w /sys/module/ttm/parameters/page_pool_size - - - - 4194304\n" | \
   sudo tee /etc/tmpfiles.d/gpu-ttm-memory.conf
 sudo dracut -f
+
+# Also set it on the kernel cmdline (covers ttm being built in or loaded early)
+sudo grubby --update-kernel=ALL --args="ttm.pages_limit=4194304 ttm.page_pool_size=4194304"
 ```
 
 > ⚠️ **Gotcha — a silent 12 GiB cap. Verify the live value, don't trust that it stuck:**
@@ -288,13 +293,13 @@ sudo dracut -f
 During inference the KV cache grows linearly with context length, competing with model weights for the same 16 GB pool. Key settings:
 
 - **`OLLAMA_CONTEXT_LENGTH=65536`** — caps default allocation at 64K. The verified ceiling where all models can process a full context within acceptable time.
-- **`OLLAMA_KV_CACHE_TYPE=q4_0`** — quantizes KV cache to 4-bit, reducing KV memory by ~4× vs FP16, with negligible generation-speed penalty (≤0.9% vs Q8_0 at 16–32K filled context on qwen3.5:9b).
+- **`OLLAMA_KV_CACHE_TYPE=q8_0`** (recommended default) — halves KV memory vs FP16 and is safe on every model measured. `q4_0` saves another ~2× and costs ≤0.9% generation speed, but see the correction below: only use it on models with 8+ KV heads when you need the extra context. The benchmarks in this document were run with `q4_0`.
 
 > **Correction (2026-09).** Earlier revisions of this document called Q4_0 KV a pure capacity trade-off. Graded measurement by perplexity shows that is wrong for part of the model space: Q4_0 costs up to 1.6% perplexity on most models, and **collapses models with few key/value heads** — every model measured with two KV heads (Qwen2.5 0.5b/1.5b/3b, Coder 1.5b/3b) and two of three with four heads, by factors of 3.45 to 607×; the four collapsing models measured at Q8_0 recover fully. No model with eight KV heads collapses, though two small ones pay 5–32%. Check `attention.head_count_kv` before deploying Q4_0; prefer `q8_0` where the cache fits. See the accompanying paper (§5.3.4) and `benchmarks/results-jucs-revision/`.
 
 ```bash
 # In /etc/systemd/system/ollama.service.d/override.conf:
-Environment=OLLAMA_KV_CACHE_TYPE=q4_0
+Environment=OLLAMA_KV_CACHE_TYPE=q8_0   # q4_0 only for 8+ KV-head models needing more context
 Environment=OLLAMA_CONTEXT_LENGTH=65536
 ```
 
@@ -304,11 +309,19 @@ Environment=OLLAMA_CONTEXT_LENGTH=65536
 
 With models consuming 11+ GB on a 16 GB system, NVMe swap is required for surviving inference peaks.
 
+On Fedora's default btrfs root, put the swapfile in its own subvolume (so snapshots of `/` still work) and let btrfs create it. The older `dd` then `chattr +C` recipe does not work: `+C` has no effect on a file that already has data, and `swapon` refuses a copy-on-write file.
+
 ```bash
-sudo dd if=/dev/zero of=/swapfile bs=1M count=16384 status=progress
-sudo chattr +C /swapfile   # disable btrfs copy-on-write
-sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon -p 10 /swapfile
-echo '/swapfile none swap sw,pri=10 0 0' | sudo tee -a /etc/fstab
+# btrfs (Fedora default)
+sudo btrfs subvolume create /swap
+sudo btrfs filesystem mkswapfile --size 16g /swap/swapfile
+sudo swapon -p 10 /swap/swapfile
+echo '/swap/swapfile none swap defaults,pri=10 0 0' | sudo tee -a /etc/fstab
+
+# ext4 / xfs
+sudo fallocate -l 16G /swapfile && sudo chmod 600 /swapfile
+sudo mkswap /swapfile && sudo swapon -p 10 /swapfile
+echo '/swapfile none swap defaults,pri=10 0 0' | sudo tee -a /etc/fstab
 ```
 
 In steady state, swap usage is ~400–850 MB (OS buffers pushed out to make room for model weights) — not active paging. SMART data after months of 24/7 operation: **3% wear, 25.4 TB total written**.
@@ -338,10 +351,23 @@ sudo systemctl set-default multi-user.target && sudo reboot
 
 ### 3.8 CPU governor — lock to `performance`
 
+Fedora 41 and later manage power profiles with `tuned` (through `tuned-ppd`), which resets `scaling_governor` after boot and undoes a `tmpfiles.d` override. Set the profile through tuned instead:
+
 ```bash
-echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
-echo 'w /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor - - - - performance' | \
-  sudo tee /etc/tmpfiles.d/cpu-governor.conf
+sudo dnf install -y tuned
+sudo systemctl enable --now tuned
+sudo tuned-adm profile throughput-performance
+cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor   # → performance
+```
+
+### 3.8a GPU governor — oberon
+
+All benchmarks here assume the oberon governor (GPU clock control for Cyan Skillfish). Without it the GPU clock is left unmanaged. On Fedora it ships in a COPR:
+
+```bash
+sudo dnf copr enable -y @exotic-soc/oberon-governor
+sudo dnf install -y oberon-governor
+sudo systemctl enable --now oberon-governor
 ```
 
 ### 3.9 40-CU Unlock (community patch — optional)
@@ -349,6 +375,8 @@ echo 'w /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor - - - - performanc
 The GFX1013 die has 40 physical Compute Units; the factory firmware exposes only 24. S. Duggan published a kernel-module patch ([github.com/duggasco/bc250-40cu-unlock](https://github.com/duggasco/bc250-40cu-unlock)) that re-enables the remaining 16 CUs by writing two GFX10 configuration registers during driver initialization. The patch is gated to PCI ID `0x13fe` (BC-250 only) and produces no persistent state — the board reverts to stock 24-CU on next reboot if the module parameter is removed.
 
 > **Attribution:** The unlock patch is S. Duggan's work. The contribution here is an independent FP32 sanity check (100M error-free multiply-adds across two boot cycles) and a paired-arm throughput re-run. The silicon on this board is not defective — the factory-disabled CUs participate correctly in GPU compute.
+
+> ⚠️ **Kernel updates.** The unlock is a patched `amdgpu` module. Every Fedora kernel update replaces it with the stock module, so the board silently drops back to 24 CUs (or fails to boot the patched build if it was installed by hand over a newer kernel). Either rebuild after each update, package it with akmods/DKMS, or hold the kernel with `sudo dnf versionlock add kernel*`. Get the stock setup stable first.
 
 **To apply the patch:**
 
@@ -789,6 +817,8 @@ For full performance numbers see §B12.
 # `PART III` — Monitoring & Intelligence
 
 ## 7. Netscan Ecosystem
+
+> ⚠️ **Not a drop-in install.** The `netscan/` jobs and the `systemd/` units for them are the original author's personal setup: they hardcode the `akandr` user, `/opt/netscan`, a Signal phone number and the `192.168.3.0/24` subnet. `scan.sh` and `vulnscan.sh` run `sudo nmap` port and CVE scans. Only run those on a network you own and are authorised to scan. Treat this part as reference material, not something to copy wholesale.
 
 A research, monitoring, and data collection system with **330 autonomous jobs** running in a continuous loop. Dashboard at `http://<LAN_IP>:8888` — 29 main pages + 101 per-host detail pages.
 
