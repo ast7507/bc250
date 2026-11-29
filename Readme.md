@@ -226,6 +226,8 @@ journalctl -k -b 0 | grep active_cu_number            # → active_cu_number 24 
 
 > **Model benchmark.** `scripts/benchmark-models.py` runs the same three prompts against several models and saves a Markdown and CSV table of load time, prompt eval rate, eval rate and GPU/CPU split to `~/bc250-benchmarks/`. Run `python3 scripts/benchmark-models.py --list` to see the presets, then `python3 scripts/benchmark-models.py` (it asks before downloading anything). Use `--models a,b` to pick your own. A model that is not `100% GPU` is flagged; check `OLLAMA_IGPU_ENABLE=1` first. `gpu_busy_percent` is not supported on this board, so use `radeontop` to watch GPU load while it runs.
 
+> **Updates and chat backups.** `scripts/bc250-update.sh` backs up the Open WebUI volume (chats, users, settings) to `/var/backups/bc250` (newest 5 kept), updates Ollama only when a newer release exists, pulls the newest Open WebUI image, then checks a model runs at `100% GPU` and Open WebUI answers. The Ollama override (`OLLAMA_VULKAN=1`, `OLLAMA_IGPU_ENABLE=1`) is saved and put back if the installer touches it. If the new Open WebUI does not start, it rolls back to the old image and the backup. Run `sudo ./scripts/bc250-update.sh`; `--backup-only`, `--list-backups` and `--restore FILE` cover backups alone. `--install-timer` runs it every Sunday at 04:00 and turns off `podman-auto-update.timer` so Open WebUI never updates without a backup.
+
 ### 3.1 Install and enable Vulkan
 
 ```bash
